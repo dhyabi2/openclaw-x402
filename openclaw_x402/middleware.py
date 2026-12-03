@@ -16,7 +16,11 @@ Usage:
         return jsonify({"data": "..."})
 """
 
+import base64
 import functools
+import hashlib
+import hmac
+import json
 import logging
 import secrets
 import time
@@ -27,10 +31,28 @@ from flask import jsonify, request
 from .config import (
     X402_NETWORK, USDC_BASE, FACILITATOR_URL, SWAP_INFO,
     is_free, has_cdp_credentials,
-    NANO_TREASURY, NANO_REQUIRE_CEMENTED, NANO_CHALLENGE_TTL,
+    NANO_TREASURY, NANO_REQUIRE_CEMENTED, NANO_REQUIRE_RECEIVE,
+    NANO_CHALLENGE_TTL, NANO_CHALLENGE_SECRET,
 )
 
 log = logging.getLogger("openclaw_x402")
+
+# Key for the stateless (HMAC-signed) Nano challenge tokens. A 402 writes
+# nothing to the database: the challenge (route, tagged amount, treasury,
+# expiry, nonce) travels inside a token the server signed, and the payer echoes
+# it back in X-NANO-CHALLENGE. See _issue_challenge / _read_challenge.
+_NANO_CHALLENGE_KEY = (
+    NANO_CHALLENGE_SECRET.encode() if NANO_CHALLENGE_SECRET else secrets.token_bytes(32)
+)
+_MAX_CHALLENGE_TOKEN_LEN = 1024
+
+
+def _b64e(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def _b64d(s):
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
 # Try importing x402 Flask helpers (optional dependency)
 try:
@@ -75,7 +97,6 @@ class X402Middleware:
             return
         try:
             db = self.db_func()
-            db.execute("""PRAGMA foreign_keys=ON""")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS x402_payments (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -89,6 +110,14 @@ class X402Middleware:
                     created_at REAL NOT NULL
                 )
             """)
+            # Migration: databases created before the Nano leg have no
+            # `currency` column, and CREATE TABLE IF NOT EXISTS does not add it.
+            # Without this, every INSERT (USDC included) would fail on them.
+            cols = [r[1] for r in db.execute("PRAGMA table_info(x402_payments)").fetchall()]
+            if "currency" not in cols:
+                db.execute(
+                    "ALTER TABLE x402_payments ADD COLUMN currency TEXT DEFAULT 'USDC'"
+                )
             # Nano spent-hash ledger: a block hash may be consumed exactly once.
             # The UNIQUE constraint is what defeats replay - a second attempt
             # to serve the same send hash fails the INSERT and is refused.
@@ -99,16 +128,8 @@ class X402Middleware:
                     path TEXT NOT NULL
                 )
             """)
-            # Issued (unconsumed) challenges, each carrying a unique tagged raw
-            # amount so a send is bound to the exact challenge it was issued for.
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS nano_challenges (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    path TEXT NOT NULL,
-                    amount_raw TEXT NOT NULL,
-                    expires_at REAL NOT NULL
-                )
-            """)
+            # No challenge table: challenges are stateless signed tokens, so
+            # an unauthenticated 402 never writes a row.
             db.commit()
             self._payment_table_created = True
         except Exception as e:
@@ -140,10 +161,12 @@ class X402Middleware:
 
         When `nano_price` (an XNO amount, e.g. "0.0005") is given AND NANO_TREASURY
         is configured, the route also accepts a Nano (XNO) settlement: the 402
-        carries a nano:mainnet accept, and a request with an `X-NANO-PAYMENT`
-        header (the send block hash) is served only when the send verifies on
-        chain (see openclaw_x402.nano.verify_send). Any other request still
-        fails closed with a 402.
+        carries a nano:mainnet accept with a unique tagged raw amount and a
+        signed `challenge` token. A request with an `X-NANO-PAYMENT` header (the
+        send block hash) AND that token echoed in `X-NANO-CHALLENGE` is served
+        only when the send verifies on chain for exactly the token's amount
+        (see openclaw_x402.nano.verify_send) and the hash was never spent. Any
+        other request still fails closed with a 402.
 
         Args:
             price: USDC atomic units (6 decimals). "10000" = $0.01
@@ -203,13 +226,16 @@ class X402Middleware:
     def _verify_nano_payment(self, nano_price, description, path):
         """Return (accepted, reason) for an X-NANO-PAYMENT attempt.
 
-        Works only when NANO_TREASURY is set. The header carries the send block
-        hash; the send is verified on chain (amount, destination, receipt,
-        optional cementing) *and* bound to a challenge this route issued: the
-        send must be for exactly the tagged amount of a live challenge for this
-        path, and the hash must not have been spent before (atomic UNIQUE
-        insert). The request is served only when all of that holds; anything
-        else - no header, a malformed hash, an unreadable block, an underpaid,
+        Works only when NANO_TREASURY is set. The request must carry the send
+        block hash in `X-NANO-PAYMENT` and the signed challenge token it was
+        quoted in `X-NANO-CHALLENGE`. The token is checked first (signature,
+        expiry, route, treasury) with no RPC and no database access; the send is
+        then verified on chain for exactly the token's tagged amount, and its
+        hash is consumed atomically (UNIQUE insert). Each payer's challenge is
+        independent, so a concurrent quote by someone else cannot invalidate it,
+        and a client holding no challenge - or a different one - cannot claim
+        another payer's send. Anything else - no header, a malformed hash, a
+        missing/forged/expired token, an unreadable block, an underpaid,
         misaddressed or already-spent send - is refused (fail closed).
         """
         if not NANO_TREASURY:
@@ -224,26 +250,28 @@ class X402Middleware:
             # keeps the independent-read amplification cost away from junk input.
             return False, "malformed block hash (not 64 hex)"
 
-        # price is an XNO decimal string; convert to raw for the challenge.
-        base_amount_raw = str(int(Decimal(str(nano_price)) * (Decimal(10) ** 30)))
-
-        # Bound the send to the challenge this route issued. The 402 carried a
-        # unique tagged amount; the send MUST pay exactly that. This is what
-        # keeps a third-party send to the treasury unclaimable and stops a
-        # payment issued for one route settling another.
-        if self.db_func:
-            expected = self._active_challenge_amount(path)
-            if expected is None:
-                return False, "no live challenge issued for this route"
-        else:
-            # No durable store => cannot bind or consume safely. Fail closed so
+        if not self.db_func:
+            # No durable store => cannot consume a hash safely. Fail closed so
             # a send can never be replayed on this rail.
-            return False, "nano rail requires a payment store (db_func) to bind and consume sends"
+            return False, "nano rail requires a payment store (db_func) to consume sends"
+
+        # Bind the send to the challenge this payer was issued. The token is
+        # verified before any RPC, so junk or foreign tokens cost nothing.
+        token = request.headers.get("X-NANO-CHALLENGE", "").strip()
+        if not token:
+            return False, "no X-NANO-CHALLENGE token"
+        expected, why = self._read_challenge(token, path)
+        if expected is None:
+            return False, why
+
+        # price is an XNO decimal string; convert to raw for the floor check.
+        base_amount_raw = str(int(Decimal(str(nano_price)) * (Decimal(10) ** 30)))
 
         try:
             receipt = verify_send(
                 block_hash, NANO_TREASURY, base_amount_raw,
                 require_cemented=NANO_REQUIRE_CEMENTED,
+                check_receive=NANO_REQUIRE_RECEIVE,
                 exact_amount=expected,
             )
         except Exception as e:  # node unreachable -> uncertainty -> fail closed
@@ -272,36 +300,58 @@ class X402Middleware:
         return True, None
 
     def _issue_challenge(self, path, base_amount_raw):
-        """Issue a Nano challenge bound to this route and return its tagged amount.
+        """Issue a stateless Nano challenge; return (token, tagged_amount_raw).
 
-        Nano has no memo field, so the send is bound to the challenge by giving
+        Nano has no memo field, so a send is bound to its challenge by giving
         each challenge a *unique* raw amount: the quoted price plus a random
-        dust tag in the low-order raw. Only a send of exactly that amount
-        satisfies the challenge, so a third-party send to the treasury at the
-        plain price can never be claimed, and a payer cannot reuse a payment
-        issued for a different route. The challenge expires so stale rows do not
-        accumulate. Returns (challenge_id, tagged_amount_raw).
+        dust tag in the low-order raw. The challenge (route, tagged amount,
+        treasury, expiry, nonce) is carried in an HMAC-signed token handed to
+        this payer only, so issuing it writes nothing to the database. Only a
+        send of exactly that amount, presented with that token, settles it.
         """
-        now = time.time()
         # A random dust tag in [0, 10**18) raw keeps the exact amount unique
         # while staying astronomically below the price (a nano_price is normally
         # >= 0.00001 XNO = 10**25 raw), so the tag never confuses the price.
-        dust = secrets.randbelow(10 ** 18)
-        tagged = int(base_amount_raw) + dust
-        db = self.db_func() if self.db_func else None
-        challenge_id = None
-        if db is not None:
-            try:
-                cur = db.execute(
-                    "INSERT INTO nano_challenges (path, amount_raw, expires_at) "
-                    "VALUES (?, ?, ?)",
-                    (path, str(tagged), now + NANO_CHALLENGE_TTL),
-                )
-                db.commit()
-                challenge_id = cur.lastrowid
-            except Exception as e:
-                log.warning("Failed to record nano challenge: %s", e)
-        return challenge_id, tagged
+        tagged = int(base_amount_raw) + secrets.randbelow(10 ** 18)
+        payload = json.dumps({
+            "v": 1,
+            "p": path,
+            "a": str(tagged),
+            "t": NANO_TREASURY,
+            "e": int(time.time() + NANO_CHALLENGE_TTL),
+            "n": secrets.token_hex(8),
+        }, separators=(",", ":"), sort_keys=True).encode()
+        sig = hmac.new(_NANO_CHALLENGE_KEY, payload, hashlib.sha256).digest()
+        return _b64e(payload) + "." + _b64e(sig), tagged
+
+    def _read_challenge(self, token, path):
+        """Verify a challenge token; return (tagged_amount_raw, None) or (None, reason)."""
+        if len(token) > _MAX_CHALLENGE_TOKEN_LEN or token.count(".") != 1:
+            return None, "malformed challenge token"
+        body, _, sig = token.partition(".")
+        try:
+            payload = _b64d(body)
+            given = _b64d(sig)
+        except Exception:
+            return None, "malformed challenge token"
+        want = hmac.new(_NANO_CHALLENGE_KEY, payload, hashlib.sha256).digest()
+        if not hmac.compare_digest(want, given):
+            return None, "challenge token signature invalid"
+        try:
+            c = json.loads(payload)
+            amount = int(c["a"])
+            expires = float(c["e"])
+        except Exception:
+            return None, "malformed challenge token"
+        if c.get("v") != 1:
+            return None, "unsupported challenge token version"
+        if c.get("p") != path:
+            return None, "challenge token issued for another route"
+        if c.get("t") != NANO_TREASURY:
+            return None, "challenge token issued for another treasury"
+        if expires <= time.time():
+            return None, "challenge token expired"
+        return amount, None
 
     def _consume_send(self, send_hash, path):
         """Atomically mark a send hash as spent. Returns True if it was free.
@@ -328,37 +378,6 @@ class X402Middleware:
             # UNIQUE violation (or any store error) => already spent / unsafe.
             return False
 
-    def _active_challenge_amount(self, path):
-        """Return the tagged raw amount of a live unconsumed challenge for path.
-
-        A challenge is 'live' when it has not expired. To keep the binding
-        unambiguous we accept a send only when it matches the *most recent* live
-        challenge for this route; older overlapping challenges are treated as
-        superseded so an old quote cannot be replayed after a newer one was
-        issued. Returns an int or None.
-        """
-        if not self.db_func:
-            return None
-        try:
-            db = self.db_func()
-            now = time.time()
-            row = db.execute(
-                "SELECT amount_raw FROM nano_challenges "
-                "WHERE path = ? AND expires_at > ? "
-                "ORDER BY id DESC LIMIT 1",
-                (path, now),
-            ).fetchone()
-            # Expire stale rows for this path so the table does not grow forever.
-            db.execute(
-                "DELETE FROM nano_challenges WHERE path = ? AND expires_at <= ?",
-                (path, now),
-            )
-            db.commit()
-            return int(row[0]) if row else None
-        except Exception as e:
-            log.warning("Failed to read nano challenge: %s", e)
-            return None
-
     def _payment_required(self, price, description, nano_price=None):
         """Return HTTP 402 with x402 payment instructions."""
         x402 = {
@@ -374,24 +393,20 @@ class X402Middleware:
         if nano_price and NANO_TREASURY:
             from .nano import build_challenge
             base_raw = int(Decimal(str(nano_price)) * (Decimal(10) ** 30))
-            # Issue a challenge the payer must satisfy: a unique tagged raw
-            # amount stored server-side. Even without a DB we bind by amount and
-            # fail safe (no consumption) rather than serve unproven work.
-            _, tagged = self._issue_challenge(request.path, base_raw)
+            # Stateless: the challenge lives in the signed token, not in a row.
+            token, tagged = self._issue_challenge(request.path, base_raw)
             x402["nano"] = build_challenge(
                 request.url, NANO_TREASURY,
                 str(tagged),
                 description=description + " (XNO)",
             )["resources"][0]
-            if self.db_func:
-                # Surface the challenge id so the payer can prove which challenge
-                # the send satisfies; bind is enforced in _verify_nano_payment.
-                x402["nano"]["challenge"] = request.path
+            # The payer sends exactly accepts[0].amount raw, then retries with
+            # X-NANO-PAYMENT: <send hash> and X-NANO-CHALLENGE: <this token>.
+            x402["nano"]["challenge"] = token
         return jsonify({
             "error": "Payment Required",
             "x402": x402,
         }), 402
-
 
     def _log_payment(self, payer, endpoint, amount, tx_hash, description, currency="USDC"):
         """Log a payment to the database."""

@@ -157,6 +157,38 @@ def premium_data():
 
 The Flask middleware uses USDC on Base chain via Coinbase facilitator. The MCP server uses RTC on RustChain. Same pattern, two payment rails.
 
+### Optional Nano (XNO) leg
+
+A route can also accept Nano by passing `nano_price` (an XNO amount) when `NANO_TREASURY` is set. The middleware needs a `db_func` for this rail (it records each spent send hash once); without one, Nano payments are refused.
+
+```python
+x402 = X402Middleware(app, treasury="0xYourBaseAddress", db_func=get_db)
+
+@app.route("/api/premium/data")
+@x402.premium(price="10000", description="Premium data export", nano_price="0.001")
+def premium_data():
+    return jsonify({"data": "your premium content"})
+```
+
+Payer flow:
+
+1. `GET` the route. The 402 body has `x402.nano.accepts[0]` (`payTo`, `amount` in **raw**) and `x402.nano.challenge` (a signed token).
+2. Send **exactly** `amount` raw to `payTo`. The amount is the price plus a random per-challenge tag in the lowest digits; Nano has no memo, so this exact amount is what ties your send to your challenge. Do not round it, and do not pay with a different 402's amount.
+3. Retry the request with `X-NANO-PAYMENT: <send block hash>` and `X-NANO-CHALLENGE: <challenge token>` before the token expires (`NANO_CHALLENGE_TTL`).
+
+Each send hash is served once. Issuing a 402 writes nothing to the database; the challenge lives only in the token.
+
+Operators: the default RPC endpoints are public third-party nodes. For money you care about, run your own Nano node (or two you trust) and set `NANO_RPC_URLS`. With several workers or across restarts, set the same `NANO_CHALLENGE_SECRET` everywhere, or tokens issued by one process are rejected by another.
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `NANO_TREASURY` | (empty: rail off) | `nano_` address that receives payments |
+| `NANO_RPC_URLS` | `https://rainstorm.city/api,https://rpc.nano.to` | Comma-separated node RPC endpoints, tried in order |
+| `NANO_REQUIRE_CEMENTED` | `1` | Serve only cemented sends; `0` accepts a confirmed send |
+| `NANO_REQUIRE_RECEIVE` | `0` | Also require the treasury to have received (pocketed) the send |
+| `NANO_CHALLENGE_TTL` | `300` | Seconds a challenge token stays valid |
+| `NANO_CHALLENGE_SECRET` | random per process | HMAC key for challenge tokens; set it for multi-worker deployments |
+
 ## Environment Variables
 
 | Variable | Default | Purpose |

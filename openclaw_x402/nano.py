@@ -21,9 +21,12 @@ How a request settles on this rail
      * its destination (link_as_account) is the configured `payTo`,
      * its amount is >= the quoted amount (the block carries the amount actually
        credited; there is no fee field to deduct),
-     * a receive crediting that exact amount exists on `payTo` (the merchant
-       reads its OWN account, so this needs no extra trust),
-     * and - when the operator requires finality - the send is cemented.
+     * optionally (``check_receive=True``, env ``NANO_REQUIRE_RECEIVE``) a
+       receive crediting that exact amount exists on `payTo`; off by default,
+       because a confirmed send to `payTo` is already irrevocable and the
+       treasury may pocket it later,
+     * and - when the operator requires finality (the default) - the send is
+       cemented.
 
 Honest limits, same as the pinned x402-nano-verify suite this ports:
   * A send whose block cannot be read is `settled: null` - uncertainty, not
@@ -36,9 +39,10 @@ Honest limits, same as the pinned x402-nano-verify suite this ports:
   * **Replay and binding are the caller's obligation** (the middleware in this
     repo implements both): a send may be served only once (the block hash is
     recorded atomically as spent), and it must match the exact tagged amount of
-    a live challenge the merchant issued for that route - Nano has no memo, so
-    the unique per-challenge amount is what binds a send to the one job it pays
-    for and stops a third-party send to the treasury being claimed.
+    signed challenge token the merchant issued to that payer - Nano has no
+    memo, so the unique per-challenge amount, carried inside the token, is what
+    binds a send to the one job it pays for and stops a third-party send to the
+    treasury being claimed.
 """
 
 from decimal import Decimal
@@ -78,18 +82,29 @@ def valid_block_hash(s) -> bool:
 # node. Override with `set_rpc(fn)` or `patch("openclaw_x402.nano.rpc_call")`.
 _rpc_fn = None
 
-# Small verified-send cache: a block hash proven once need not be re-proven at
-# 100 RPC calls per request on the next hit. Bounded; cleared on of a test rpc.
-_verified_cache = {}
-
-# Cache of (send_hash) -> (receive_hash, amount_raw|None) for linked-receive
-# lookups, so a busy treasury is not re-scanned for the same send every request.
+# Cache of send_hash -> (receive_hash, amount_raw) for linked-receive lookups,
+# so a busy treasury is not re-scanned for the same send every request. Only
+# POSITIVE results are cached: a receive that is missing now may appear once
+# the treasury pockets the send, so a miss is never remembered (caching it
+# would strand a payment that is merely not received yet). Bounded.
 _linked_cache = {}
+_LINKED_CACHE_MAX = 1024
 
 
 def clear_cache() -> None:
-    _verified_cache.clear()
     _linked_cache.clear()
+
+
+def is_confirmed(value) -> bool:
+    """True only for a node's affirmative ``confirmed`` field.
+
+    Nano node RPC returns ``"confirmed": "true"`` / ``"false"`` as STRINGS, so
+    ``bool("false")`` would be True. Accept the string "true" (any case) or a
+    real boolean True; everything else (including "false", "", None) is False.
+    """
+    if value is True:
+        return True
+    return isinstance(value, str) and value.strip().lower() == "true"
 
 
 def set_rpc(fn) -> None:
@@ -177,14 +192,16 @@ def find_linked_receive(pay_to: str, send_hash: str, scan: int = 100):
         link = bi.get("contents", {}).get("link")
         if link == send_hash:
             result = (h, str(bi.get("amount") or b.get("amount")))
+            if len(_linked_cache) >= _LINKED_CACHE_MAX:
+                _linked_cache.clear()
             _linked_cache[send_hash] = result
             return result
-    _linked_cache[send_hash] = (None, None)
+    # Not found (yet): deliberately NOT cached - see _linked_cache above.
     return None, None
 
 
 def verify_send(send_hash: str, pay_to: str, amount_raw, require_cemented: bool = False,
-                check_receive: bool = True, exact_amount=None) -> dict:
+                check_receive: bool = False, exact_amount=None) -> dict:
     """Settle only from a send validated against the operator's own challenge.
 
     `receipt["settled"]` is True only when every field is proven; False on a
@@ -236,7 +253,8 @@ def verify_send(send_hash: str, pay_to: str, amount_raw, require_cemented: bool 
     amount = int(info.get("amount"))
     receipt["amount_raw"] = str(amount)
     receipt["amount_xno"] = raw_to_xno(amount)
-    receipt["proof"]["confirmed"] = bool(info.get("confirmed"))
+    confirmed = is_confirmed(info.get("confirmed"))
+    receipt["proof"]["confirmed"] = confirmed
 
     if exact_amount is not None and amount != int(exact_amount):
         # Challenge binding: the send must pay the exact tagged amount this
@@ -258,7 +276,12 @@ def verify_send(send_hash: str, pay_to: str, amount_raw, require_cemented: bool 
         receipt["proof"]["cemented"] = None
 
     if check_receive:
-        rh, ramt = find_linked_receive(pay_to, send_hash)
+        try:
+            rh, ramt = find_linked_receive(pay_to, send_hash)
+        except Exception as e:
+            receipt["reasons"].append("rpc_error: %s" % e)
+            receipt["settled"] = None
+            return receipt
         if rh:
             receipt["proof"]["receive_block"] = rh
             receipt["received_raw"] = ramt
@@ -270,7 +293,7 @@ def verify_send(send_hash: str, pay_to: str, amount_raw, require_cemented: bool 
             receipt["settled"] = None  # sent, not yet credited: uncertainty
             return receipt
 
-    if not info.get("confirmed"):
+    if not confirmed:
         receipt["reasons"].append("send_not_confirmed")
         return receipt
     if require_cemented and not receipt["proof"].get("cemented"):
