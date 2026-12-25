@@ -400,6 +400,30 @@ class NanoRequireCementedTests(_Base):
             self.assertEqual(pay(c, token).status_code, 200)
 
 
+class NanoAmountConversionTests(unittest.TestCase):
+    """Raw amounts reach 39 digits; nothing may round them to 28."""
+
+    def test_raw_to_xno_is_exact_above_28_digits(self):
+        raw = 1234567890123456789012345678901  # > 2**53, 31 digits
+        self.assertEqual(nano_mod.raw_to_xno(raw), "1.234567890123456789012345678901")
+        # A 1.5 XNO price with a dust tag, as a receipt records it.
+        self.assertEqual(nano_mod.raw_to_xno(1500000000000000000000000123456),
+                         "1.500000000000000000000000123456")
+        self.assertEqual(nano_mod.raw_to_xno(10 ** 25), "0.00001")
+        self.assertEqual(nano_mod.raw_to_xno(10 ** 30), "1")
+        self.assertEqual(nano_mod.raw_to_xno(0), "0")
+
+    def test_xno_to_raw_is_exact_and_round_trips(self):
+        raw = 1234567890123456789012345678901
+        self.assertEqual(nano_mod.xno_to_raw("1.234567890123456789012345678901"), raw)
+        self.assertEqual(nano_mod.xno_to_raw(nano_mod.raw_to_xno(raw)), raw)
+        self.assertEqual(nano_mod.xno_to_raw("0.00001"), 10 ** 25)
+        with self.assertRaises(ValueError):
+            nano_mod.xno_to_raw("0.0000000000000000000000000000001")
+        with self.assertRaises(ValueError):
+            nano_mod.xno_to_raw("-1")
+
+
 class PaymentTableMigrationTests(unittest.TestCase):
     """Review point 4: an existing pre-Nano database gains `currency`."""
 

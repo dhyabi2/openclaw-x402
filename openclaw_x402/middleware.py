@@ -240,7 +240,7 @@ class X402Middleware:
         """
         if not NANO_TREASURY:
             return False, "nano rail not configured"
-        from .nano import verify_send, valid_block_hash
+        from .nano import verify_send, valid_block_hash, xno_to_raw
 
         block_hash = request.headers.get("X-NANO-PAYMENT", "").strip()
         if not block_hash:
@@ -265,7 +265,7 @@ class X402Middleware:
             return False, why
 
         # price is an XNO decimal string; convert to raw for the floor check.
-        base_amount_raw = str(int(Decimal(str(nano_price)) * (Decimal(10) ** 30)))
+        base_amount_raw = str(xno_to_raw(nano_price))
 
         try:
             receipt = verify_send(
@@ -391,8 +391,8 @@ class X402Middleware:
             "description": description,
         }
         if nano_price and NANO_TREASURY:
-            from .nano import build_challenge
-            base_raw = int(Decimal(str(nano_price)) * (Decimal(10) ** 30))
+            from .nano import build_challenge, xno_to_raw
+            base_raw = xno_to_raw(nano_price)
             # Stateless: the challenge lives in the signed token, not in a row.
             token, tagged = self._issue_challenge(request.path, base_raw)
             x402["nano"] = build_challenge(

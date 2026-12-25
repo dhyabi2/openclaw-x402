@@ -45,7 +45,7 @@ Honest limits, same as the pinned x402-nano-verify suite this ports:
     treasury being claimed.
 """
 
-from decimal import Decimal
+from decimal import Decimal, localcontext
 import os
 import re
 
@@ -142,8 +142,32 @@ def rpc_call(action: str, **params) -> dict:
 
 
 def raw_to_xno(raw) -> str:
-    """Render a raw amount as a decimal string of XNO (e.g. 0.00001)."""
-    return format((Decimal(int(raw)) / RAW_PER_XNO).normalize(), "f")
+    """Render a raw amount as an exact decimal string of XNO (e.g. 0.00001).
+
+    Integer arithmetic, not a Decimal division: the default 28-digit context
+    turned a tagged 1500000000000000000000000123456 raw into
+    "1.500000000000000000000000123".
+    """
+    whole, frac = divmod(int(raw), 10 ** 30)
+    text = str(frac).rjust(30, "0").rstrip("0")
+    return f"{whole}.{text}" if text else str(whole)
+
+
+def xno_to_raw(xno) -> int:
+    """Convert an XNO decimal string (or number) to raw exactly.
+
+    Uses a context wide enough for the 39-digit raw range (the default keeps
+    28 digits) and refuses amounts finer than 1 raw instead of truncating.
+    """
+    value = Decimal(str(xno).strip())
+    if not value.is_finite() or value < 0:
+        raise ValueError(f"invalid XNO amount: {xno!r}")
+    with localcontext() as ctx:
+        ctx.prec = 80
+        raw = value * (10 ** 30)
+        if raw != raw.to_integral_value():
+            raise ValueError(f"XNO amount finer than 1 raw: {xno!r}")
+        return int(raw)
 
 
 def build_challenge(resource: str, pay_to: str, amount_raw, description=None,
