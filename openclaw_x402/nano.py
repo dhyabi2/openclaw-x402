@@ -62,7 +62,7 @@ _BLOCK_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 # should set it to the node(s) they run themselves.
 DEFAULT_RPC_ENDPOINTS = [
     "https://rainstorm.city/api",
-    "https://rpc.nano.to",
+    "https://nanoslo.0x.no/proxy",
 ]
 
 

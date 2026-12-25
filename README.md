@@ -183,7 +183,7 @@ Operators: the default RPC endpoints are public third-party nodes. For money you
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `NANO_TREASURY` | (empty: rail off) | `nano_` address that receives payments |
-| `NANO_RPC_URLS` | `https://rainstorm.city/api,https://rpc.nano.to` | Comma-separated node RPC endpoints, tried in order |
+| `NANO_RPC_URLS` | `https://rainstorm.city/api,https://nanoslo.0x.no/proxy` | Comma-separated node RPC endpoints, tried in order |
 | `NANO_REQUIRE_CEMENTED` | `1` | Serve only cemented sends; `0` accepts a confirmed send |
 | `NANO_REQUIRE_RECEIVE` | `0` | Also require the treasury to have received (pocketed) the send |
 | `NANO_CHALLENGE_TTL` | `300` | Seconds a challenge token stays valid |
